@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [playback] Stop loading a track once the player no longer waits for it, such as after skipping past it, instead of finishing the load in the background
 - [core] Ask for audio keys one at a time and at least 200 ms apart, and after Spotify refuses one with code 2 wait 3, then 5, then 10 seconds before asking for another, so a burst of requests no longer prolongs a run of refusals; `AudioKeyManager::request` asks again for such a key up to seven times, about a minute, and returns any other refusal at once
+- [connect] Keep responding to dealer requests while `Spirc::transfer` waits for Spotify, avoiding a playback transfer stall
 - [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context
 
 ### Added
