@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - [core] Reject an access-point handshake packet whose size is under four bytes or over 64 KiB, instead of panicking or allocating whatever size it names
+- [connect] Reply to a transfer request before sending the new state, so that a transfer to a device on a slow connection doesn't time out and fail
 - [core] Pass on dealer messages that carry plain JSON, such as collection updates, instead of dropping them with a base64 warning
 - [core] Fixed AP login on Windows on ARM by using the supported desktop platform identifier
 - [core] Audio key requests now retry up to 2 times on timeout before giving up, improving resilience after access-point reconnects
