@@ -43,6 +43,11 @@ use tokio::sync::{mpsc, oneshot};
 use crate::SAMPLES_PER_SECOND;
 
 const PRELOAD_NEXT_TRACK_BEFORE_END_DURATION_MS: u32 = 30000;
+
+/// How long a load may wait for the metadata resolution of its id (relink check). A
+/// resolution that is not in by then is released as a normal load (`Reload(None)`), so a
+/// slow metadata round trip cannot hold the next title back for longer than this.
+const RELINK_HOLD_MAX: Duration = Duration::from_secs(1);
 pub const DB_VOLTAGE_RATIO: f64 = 20.0;
 pub const PCM_AT_0DBFS: f64 = 1.0;
 
@@ -107,10 +112,44 @@ struct PlayerInternal {
 /// A `Load` held back while the requested id is resolved to the file it plays.
 struct PendingRelink {
     track_id: SpotifyUri,
+    /// Fixed when the load is held (see `relink_hold_request_id`), never `None` once held.
     play_request_id_option: Option<u64>,
     play: bool,
     position_ms: u32,
     resolver: oneshot::Receiver<Option<AudioItem>>,
+}
+
+impl PendingRelink {
+    /// A transport command that arrives while the load is held: `Play` and `Pause` only
+    /// set what the load will do once it has run (as `handle_play` does for a state that
+    /// is still loading), `Seek` moves the position the load starts at. Returns whether
+    /// the command was taken; every other command is not (the held load runs first).
+    fn queue(&mut self, cmd: &PlayerCommand) -> bool {
+        match cmd {
+            PlayerCommand::Play => self.play = true,
+            PlayerCommand::Pause => self.play = false,
+            PlayerCommand::Seek(position_ms) => self.position_ms = *position_ms,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The play request id of a load that is held for its relink check. The held load gets its
+/// id now, and the caller announces it with `PlayRequestIdChanged`: an `EndOfTrack` of the
+/// title still playing that arrives while the load waits then carries the old id and is
+/// stale to the Spirc (it does not count as the current title ending and does not skip).
+fn relink_hold_request_id(
+    play_request_id_option: Option<u64>,
+    generator: &mut SeqGenerator<u64>,
+) -> u64 {
+    let generated = generator.get();
+    play_request_id_option.unwrap_or(generated)
+}
+
+/// Runs a resolution for at most `max`: its result, or `None` when it did not finish in time.
+async fn bounded_resolution<T, F: Future<Output = Option<T>>>(max: Duration, work: F) -> Option<T> {
+    tokio::time::timeout(max, work).await.ok().flatten()
 }
 
 /// Where a load stands in the resolve-first step for relinked ids.
@@ -2108,10 +2147,19 @@ impl PlayerInternal {
                 &track_id,
                 preload_holds_requested,
             ) {
+                // The held load gets its play request id now and announces it: the title that
+                // still plays ends under the old id, which the Spirc then takes as stale.
+                let held_id = relink_hold_request_id(
+                    play_request_id_option,
+                    &mut self.play_request_id_generator,
+                );
+                self.send_event(PlayerEvent::PlayRequestIdChanged {
+                    play_request_id: held_id,
+                });
                 let resolver = self.resolve_relink(track_id.clone());
                 self.pending_relink = Some(PendingRelink {
                     track_id,
-                    play_request_id_option,
+                    play_request_id_option: Some(held_id),
                     play,
                     position_ms,
                     resolver,
@@ -2466,14 +2514,17 @@ impl PlayerInternal {
 
     fn handle_command(&mut self, cmd: PlayerCommand) -> PlayerResult {
         debug!("command={cmd:?}");
+        // Play, Pause and Seek of a recovery arrive while the load waits: they queue on it
+        // (the held load is not run early for them).
+        if let Some(pending) = self.pending_relink.as_mut() {
+            if pending.queue(&cmd) {
+                debug!("command queued on the held load: {cmd:?}");
+                return Ok(());
+            }
+        }
         if matches!(
             cmd,
-            PlayerCommand::Load { .. }
-                | PlayerCommand::Preload { .. }
-                | PlayerCommand::Seek(_)
-                | PlayerCommand::Play
-                | PlayerCommand::Pause
-                | PlayerCommand::Stop
+            PlayerCommand::Load { .. } | PlayerCommand::Preload { .. } | PlayerCommand::Stop
         ) {
             self.flush_pending_relink();
         }
@@ -2652,9 +2703,12 @@ impl PlayerInternal {
         };
         let (mut result_tx, result_rx) = oneshot::channel();
         tokio::runtime::Handle::current().spawn(async move {
-            let item = unless_abandoned(&mut result_tx, loader.resolve_remote_item(spotify_uri))
-                .await
-                .flatten();
+            let item = unless_abandoned(
+                &mut result_tx,
+                bounded_resolution(RELINK_HOLD_MAX, loader.resolve_remote_item(spotify_uri)),
+            )
+            .await
+            .flatten();
             let _ = result_tx.send(item);
         });
         result_rx
@@ -3165,5 +3219,123 @@ mod abandoned_load_tests {
             std::future::pending::<u32>(),
         ));
         assert_eq!(output, None);
+    }
+}
+
+#[cfg(test)]
+mod held_relink_tests {
+    use super::{
+        PendingRelink, PlayerCommand, RELINK_HOLD_MAX, bounded_resolution, relink_hold_request_id,
+    };
+    use crate::core::{SpotifyUri, util::SeqGenerator};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    const REQUESTED: &str = "spotify:track:6rqhFgbbKwnb9MLmUQDhG6";
+
+    fn held(play: bool, position_ms: u32) -> PendingRelink {
+        let (_tx, rx) = oneshot::channel();
+        PendingRelink {
+            track_id: SpotifyUri::from_uri(REQUESTED).expect("test uri should parse"),
+            play_request_id_option: Some(5),
+            play,
+            position_ms,
+            resolver: rx,
+        }
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime should build")
+            .block_on(future)
+    }
+
+    /// The Spirc takes an event as the current title's only while its play request id is the
+    /// one announced last (connect/src/spirc.rs, handle_player_event).
+    fn spirc_counts_as_current(event_id: u64, announced: u64) -> bool {
+        event_id == announced
+    }
+
+    #[test]
+    fn a_held_load_announces_a_fresh_id_and_an_end_of_track_of_the_old_title_is_stale() {
+        // the title that plays was loaded under id 3; the generator is at 4
+        let mut generator = SeqGenerator::new(4u64);
+        let announced = relink_hold_request_id(None, &mut generator);
+        assert_eq!(announced, 4);
+        assert!(
+            !spirc_counts_as_current(3, announced),
+            "EndOfTrack of the old title while the relink is pending"
+        );
+        assert!(spirc_counts_as_current(announced, announced));
+    }
+
+    #[test]
+    fn a_held_load_keeps_the_id_the_command_brought() {
+        let mut generator = SeqGenerator::new(9u64);
+        assert_eq!(relink_hold_request_id(Some(2), &mut generator), 2);
+        // the generator advanced as the load path did before (eager get)
+        assert_eq!(relink_hold_request_id(None, &mut generator), 10);
+    }
+
+    #[test]
+    fn play_and_pause_queue_on_the_held_load() {
+        let mut pending = held(false, 0);
+        assert!(pending.queue(&PlayerCommand::Play));
+        assert!(pending.play);
+        assert!(pending.queue(&PlayerCommand::Pause));
+        assert!(!pending.play);
+    }
+
+    #[test]
+    fn seek_moves_the_position_of_the_held_load() {
+        let mut pending = held(true, 1000);
+        assert!(pending.queue(&PlayerCommand::Seek(84_858)));
+        assert_eq!(pending.position_ms, 84_858);
+        assert!(pending.play, "a seek does not change play");
+    }
+
+    #[test]
+    fn load_preload_and_stop_are_not_taken_the_held_load_runs_first() {
+        let mut pending = held(true, 1000);
+        let load = PlayerCommand::Load {
+            track_id: SpotifyUri::from_uri(REQUESTED).expect("test uri should parse"),
+            play: false,
+            position_ms: 7,
+        };
+        let preload = PlayerCommand::Preload {
+            track_id: SpotifyUri::from_uri(REQUESTED).expect("test uri should parse"),
+        };
+        for cmd in [load, preload, PlayerCommand::Stop] {
+            assert!(!pending.queue(&cmd), "{cmd:?}");
+        }
+        assert!(pending.play);
+        assert_eq!(pending.position_ms, 1000);
+    }
+
+    #[test]
+    fn a_resolution_that_does_not_come_in_is_released_after_the_bound() {
+        let t0 = Instant::now();
+        let out: Option<u32> = block_on(bounded_resolution(
+            Duration::from_millis(40),
+            std::future::pending::<Option<u32>>(),
+        ));
+        assert_eq!(out, None);
+        assert!(t0.elapsed() >= Duration::from_millis(40));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_resolution_in_time_is_kept() {
+        let out = block_on(bounded_resolution(RELINK_HOLD_MAX, async { Some(7u32) }));
+        assert_eq!(out, Some(7));
+        let none = block_on(bounded_resolution(RELINK_HOLD_MAX, async { None::<u32> }));
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn the_hold_bound_is_one_second() {
+        assert_eq!(RELINK_HOLD_MAX, Duration::from_secs(1));
     }
 }
