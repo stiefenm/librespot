@@ -97,7 +97,30 @@ struct PlayerInternal {
     /// Time and requested position of the last same-track reload that seeked.
     last_same_track_reload: Option<(Instant, u32)>,
 
+    /// A load of a track that is not the one playing, waiting for the metadata
+    /// resolution that tells whether it is the file already loaded (relinked id).
+    pending_relink: Option<PendingRelink>,
+
     local_file_lookup: Arc<LocalFileLookup>,
+}
+
+/// A `Load` held back while the requested id is resolved to the file it plays.
+struct PendingRelink {
+    track_id: SpotifyUri,
+    play_request_id_option: Option<u64>,
+    play: bool,
+    position_ms: u32,
+    resolver: oneshot::Receiver<Option<AudioItem>>,
+}
+
+/// Where a load stands in the resolve-first step for relinked ids.
+enum RelinkStep {
+    /// Fresh command: resolve the requested id first when it may be the loaded file.
+    Check,
+    /// The requested id resolved to the file already loaded: take the same-track path.
+    SameFile,
+    /// Not the loaded file (or not resolved): the normal load, with the resolved item when there is one.
+    Reload(Option<AudioItem>),
 }
 
 static PLAYER_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -533,6 +556,7 @@ impl Player {
                 last_progress_update: Instant::now(),
 
                 last_same_track_reload: None,
+                pending_relink: None,
 
                 local_file_lookup: Arc::new(local_file_lookup),
             };
@@ -1012,11 +1036,13 @@ impl PlayerTrackLoader {
     async fn load_track(
         &self,
         track_uri: SpotifyUri,
+        resolved: Option<AudioItem>,
         position_ms: u32,
     ) -> Option<PlayerLoadedTrackData> {
         match track_uri {
             SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => {
-                self.load_remote_track(track_uri, position_ms).await
+                self.load_remote_track(track_uri, resolved, position_ms)
+                    .await
             }
             SpotifyUri::Local { .. } => self.load_local_track(track_uri, position_ms).await,
             _ => {
@@ -1026,9 +1052,36 @@ impl PlayerTrackLoader {
         }
     }
 
+    /// Metadata only, no audio file is opened: the item the id plays as, after
+    /// the availability check and the alternatives (relinked ids) are applied.
+    async fn resolve_remote_item(&self, track_uri: SpotifyUri) -> Option<AudioItem> {
+        let track_id: SpotifyId = match (&track_uri).try_into() {
+            Ok(id) => id,
+            Err(_) => {
+                warn!("<{track_uri}> could not be converted to a base62 ID");
+                return None;
+            }
+        };
+
+        match AudioItem::get_file(&self.session, track_uri).await {
+            Ok(audio) => match self.find_available_alternative(audio).await {
+                Some(audio) => Some(audio),
+                None => {
+                    warn!("spotify:track:<{}> is not available", track_id.to_base62());
+                    None
+                }
+            },
+            Err(e) => {
+                error!("Unable to load audio item: {e:?}");
+                None
+            }
+        }
+    }
+
     async fn load_remote_track(
         &self,
         track_uri: SpotifyUri,
+        resolved: Option<AudioItem>,
         position_ms: u32,
     ) -> Option<PlayerLoadedTrackData> {
         let track_id: SpotifyId = match (&track_uri).try_into() {
@@ -1039,18 +1092,10 @@ impl PlayerTrackLoader {
             }
         };
 
-        let audio_item = match AudioItem::get_file(&self.session, track_uri).await {
-            Ok(audio) => match self.find_available_alternative(audio).await {
-                Some(audio) => audio,
-                None => {
-                    warn!("spotify:track:<{}> is not available", track_id.to_base62());
-                    return None;
-                }
-            },
-            Err(e) => {
-                error!("Unable to load audio item: {e:?}");
-                return None;
-            }
+        // The resolve-first step of a load while a track plays has already fetched the item.
+        let audio_item = match resolved {
+            Some(audio_item) => audio_item,
+            None => self.resolve_remote_item(track_uri).await?,
         };
 
         info!(
@@ -1400,6 +1445,23 @@ impl Future for PlayerInternal {
             if let Some(cmd) = cmd {
                 if let Err(e) = self.handle_command(cmd) {
                     error!("Error handling command: {e}");
+                }
+            }
+
+            // A load waiting for the metadata resolution of its id
+            let relink_result = match self.pending_relink.as_mut() {
+                Some(pending) => match Pin::new(&mut pending.resolver).poll(cx) {
+                    Poll::Ready(result) => Some(result),
+                    Poll::Pending => None,
+                },
+                None => None,
+            };
+            if let Some(result) = relink_result {
+                all_futures_completed_or_not_ready = false;
+                if let Some(pending) = self.pending_relink.take() {
+                    if let Err(e) = self.finish_relink_check(pending, result.ok().flatten()) {
+                        error!("Error handling command: {e}");
+                    }
                 }
             }
 
@@ -2004,6 +2066,65 @@ impl PlayerInternal {
         play: bool,
         position_ms: u32,
     ) -> PlayerResult {
+        self.handle_command_load_step(
+            track_id,
+            play_request_id_option,
+            play,
+            position_ms,
+            RelinkStep::Check,
+        )
+    }
+
+    fn handle_command_load_step(
+        &mut self,
+        track_id: SpotifyUri,
+        play_request_id_option: Option<u64>,
+        play: bool,
+        position_ms: u32,
+        relink: RelinkStep,
+    ) -> PlayerResult {
+        // A relinked title is asked for under another id than the one it was loaded under
+        // (the Spirc takeover after a recovery loads the playlist entry id), and the
+        // shortcut below compares ids: the same file would be opened again. Resolve the
+        // requested id first (metadata only) and decide on the file.
+        if matches!(relink, RelinkStep::Check) {
+            let current_command_id = match &self.state {
+                PlayerState::Playing {
+                    track_id: current, ..
+                }
+                | PlayerState::Paused {
+                    track_id: current, ..
+                } => Some(current),
+                _ => None,
+            };
+            let preload_holds_requested = matches!(
+                &self.preload,
+                PlayerPreload::Ready { track_id: preloaded, .. }
+                    | PlayerPreload::Loading { track_id: preloaded, .. }
+                    if *preloaded == track_id
+            );
+            if same_file_after_relink_needs_resolution(
+                current_command_id,
+                &track_id,
+                preload_holds_requested,
+            ) {
+                let resolver = self.resolve_relink(track_id.clone());
+                self.pending_relink = Some(PendingRelink {
+                    track_id,
+                    play_request_id_option,
+                    play,
+                    position_ms,
+                    resolver,
+                });
+                return Ok(());
+            }
+        }
+        let (same_file, resolved) = match relink {
+            RelinkStep::Check => (false, None),
+            RelinkStep::SameFile => (true, None),
+            RelinkStep::Reload(resolved) => (false, resolved),
+        };
+
         let play_request_id =
             play_request_id_option.unwrap_or(self.play_request_id_generator.get());
 
@@ -2071,7 +2192,7 @@ impl PlayerInternal {
             ..
         } = self.state
         {
-            if *current_track_id == track_id {
+            if *current_track_id == track_id || same_file {
                 // we can use the current decoder. Ensure it's at the correct position.
                 if position_ms != *stream_position_ms {
                     let now = Instant::now();
@@ -2212,8 +2333,8 @@ impl PlayerInternal {
         self.preload = PlayerPreload::None;
 
         // If we don't have a loader yet, create one from scratch.
-        let loader =
-            loader.unwrap_or_else(|| Box::pin(self.load_track(track_id.clone(), position_ms)));
+        let loader = loader
+            .unwrap_or_else(|| Box::pin(self.load_track(track_id.clone(), resolved, position_ms)));
 
         // Set ourselves to a loading state.
         self.state = PlayerState::Loading {
@@ -2269,7 +2390,7 @@ impl PlayerInternal {
 
         // schedule the preload of the current track if desired.
         if preload_track {
-            let loader = self.load_track(track_id.clone(), 0);
+            let loader = self.load_track(track_id.clone(), None, 0);
             self.preload = PlayerPreload::Loading {
                 track_id,
                 loader: Box::pin(loader),
@@ -2345,6 +2466,17 @@ impl PlayerInternal {
 
     fn handle_command(&mut self, cmd: PlayerCommand) -> PlayerResult {
         debug!("command={cmd:?}");
+        if matches!(
+            cmd,
+            PlayerCommand::Load { .. }
+                | PlayerCommand::Preload { .. }
+                | PlayerCommand::Seek(_)
+                | PlayerCommand::Play
+                | PlayerCommand::Pause
+                | PlayerCommand::Stop
+        ) {
+            self.flush_pending_relink();
+        }
         match cmd {
             PlayerCommand::Load {
                 track_id,
@@ -2472,6 +2604,7 @@ impl PlayerInternal {
     fn load_track(
         &mut self,
         spotify_uri: SpotifyUri,
+        resolved: Option<AudioItem>,
         position_ms: u32,
     ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send + 'static {
         // This method creates a future that returns the loaded stream and associated info.
@@ -2493,7 +2626,7 @@ impl PlayerInternal {
 
         let load_handle = thread::spawn(move || {
             let mut result_tx = result_tx;
-            let load = loader.load_track(spotify_uri, position_ms);
+            let load = loader.load_track(spotify_uri, resolved, position_ms);
             let data = handle.block_on(unless_abandoned(&mut result_tx, load));
             if let Some(data) = data.flatten() {
                 let _ = result_tx.send(data);
@@ -2507,6 +2640,85 @@ impl PlayerInternal {
         load_handles.insert(load_handle.thread().id(), load_handle);
 
         result_rx.map_err(|_| ())
+    }
+
+    /// Resolves `spotify_uri` to the item it plays as, off the player thread.
+    /// The result is `None` when it could not be resolved or the receiver is gone.
+    fn resolve_relink(&mut self, spotify_uri: SpotifyUri) -> oneshot::Receiver<Option<AudioItem>> {
+        let loader = PlayerTrackLoader {
+            session: self.session.clone(),
+            config: self.config.clone(),
+            local_file_lookup: self.local_file_lookup.clone(),
+        };
+        let (mut result_tx, result_rx) = oneshot::channel();
+        tokio::runtime::Handle::current().spawn(async move {
+            let item = unless_abandoned(&mut result_tx, loader.resolve_remote_item(spotify_uri))
+                .await
+                .flatten();
+            let _ = result_tx.send(item);
+        });
+        result_rx
+    }
+
+    /// The resolution of a held back load is in: same file as the loaded one takes the
+    /// same-track path, anything else (also a failed resolution) the normal load.
+    fn finish_relink_check(
+        &mut self,
+        pending: PendingRelink,
+        resolved: Option<AudioItem>,
+    ) -> PlayerResult {
+        let PendingRelink {
+            track_id,
+            play_request_id_option,
+            play,
+            position_ms,
+            ..
+        } = pending;
+
+        let loaded_file = match &self.state {
+            PlayerState::Playing { audio_item, .. } | PlayerState::Paused { audio_item, .. } => {
+                Some(audio_item.track_id.clone())
+            }
+            _ => None,
+        };
+
+        let step = match loaded_file {
+            Some(loaded)
+                if same_file_after_relink(&loaded, resolved.as_ref().map(|r| &r.track_id)) =>
+            {
+                info!(
+                    "Same file after relink: requested <{track_id}> resolves to the loaded <{loaded}>"
+                );
+                RelinkStep::SameFile
+            }
+            _ => RelinkStep::Reload(resolved),
+        };
+
+        self.handle_command_load_step(track_id, play_request_id_option, play, position_ms, step)
+    }
+
+    /// A command that touches the player state arrived while a load still waits for its
+    /// resolution: the load goes first, as a normal load, so the commands keep their order.
+    fn flush_pending_relink(&mut self) {
+        if let Some(pending) = self.pending_relink.take() {
+            debug!("relink resolution not waited for: a command arrived first");
+            let PendingRelink {
+                track_id,
+                play_request_id_option,
+                play,
+                position_ms,
+                ..
+            } = pending;
+            if let Err(e) = self.handle_command_load_step(
+                track_id,
+                play_request_id_option,
+                play,
+                position_ms,
+                RelinkStep::Reload(None),
+            ) {
+                error!("Error handling command: {e}");
+            }
+        }
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
@@ -2772,6 +2984,112 @@ fn same_track_reload_is_redundant(
                 && current_ms.abs_diff(requested_ms) <= SAME_TRACK_RELOAD_MAX_DELTA_MS
         }
         None => false,
+    }
+}
+
+/// Does a load of `requested` need its id resolved before it is decided whether the file
+/// already playing is the one asked for? Only while a track plays or is paused under
+/// another command id (`current_command_id`), for a remote track that no preload holds
+/// (a preloaded one is taken as before, without a metadata round trip). The same command
+/// id keeps the same-track shortcut as it was.
+fn same_file_after_relink_needs_resolution(
+    current_command_id: Option<&SpotifyUri>,
+    requested: &SpotifyUri,
+    preload_holds_requested: bool,
+) -> bool {
+    match current_command_id {
+        Some(current) => {
+            current != requested
+                && !preload_holds_requested
+                && matches!(
+                    requested,
+                    SpotifyUri::Track { .. } | SpotifyUri::Episode { .. }
+                )
+        }
+        None => false,
+    }
+}
+
+/// The requested id resolved (alternatives applied) to the file that is loaded now: the
+/// load takes the same-track path, the Player keeps its decoder and position. Another
+/// file, or a resolution that failed, is a normal load.
+fn same_file_after_relink(loaded_file: &SpotifyUri, resolved: Option<&SpotifyUri>) -> bool {
+    resolved.is_some_and(|resolved| resolved == loaded_file)
+}
+
+#[cfg(test)]
+mod same_file_after_relink_tests {
+    use super::{same_file_after_relink, same_file_after_relink_needs_resolution};
+    use crate::core::SpotifyUri;
+
+    // 080uMD and 71DxDM of the #252 trace, as full-length ids.
+    const LOADED: &str = "spotify:track:3n3Ppam7vgaVa1iaRUc9Lp";
+    const RELINKED: &str = "spotify:track:6rqhFgbbKwnb9MLmUQDhG6";
+    const OTHER: &str = "spotify:track:0VjIjW4GlUZAMYd2vXMi3b";
+    const LOCAL: &str = "spotify:local:Artist:Album:Title:200";
+
+    fn uri(s: &str) -> SpotifyUri {
+        SpotifyUri::from_uri(s).expect("test uri should parse")
+    }
+
+    #[test]
+    fn same_file_after_relink_resolved_equals_loaded() {
+        assert!(same_file_after_relink(&uri(LOADED), Some(&uri(LOADED))));
+    }
+
+    #[test]
+    fn same_file_after_relink_resolved_to_another_file_reloads() {
+        assert!(!same_file_after_relink(&uri(LOADED), Some(&uri(OTHER))));
+    }
+
+    #[test]
+    fn same_file_after_relink_failed_resolution_reloads() {
+        assert!(!same_file_after_relink(&uri(LOADED), None));
+    }
+
+    #[test]
+    fn same_file_after_relink_resolves_a_different_id_while_playing_or_paused() {
+        assert!(same_file_after_relink_needs_resolution(
+            Some(&uri(LOADED)),
+            &uri(RELINKED),
+            false
+        ));
+    }
+
+    #[test]
+    fn same_file_after_relink_skips_resolution_for_the_command_id() {
+        assert!(!same_file_after_relink_needs_resolution(
+            Some(&uri(LOADED)),
+            &uri(LOADED),
+            false
+        ));
+    }
+
+    #[test]
+    fn same_file_after_relink_skips_resolution_without_a_current_track() {
+        assert!(!same_file_after_relink_needs_resolution(
+            None,
+            &uri(RELINKED),
+            false
+        ));
+    }
+
+    #[test]
+    fn same_file_after_relink_skips_resolution_when_a_preload_holds_the_track() {
+        assert!(!same_file_after_relink_needs_resolution(
+            Some(&uri(LOADED)),
+            &uri(RELINKED),
+            true
+        ));
+    }
+
+    #[test]
+    fn same_file_after_relink_skips_resolution_for_local_files() {
+        assert!(!same_file_after_relink_needs_resolution(
+            Some(&uri(LOADED)),
+            &uri(LOCAL),
+            false
+        ));
     }
 }
 
