@@ -276,7 +276,7 @@ impl Session {
                 error!("{e}");
                 if let Some(session) = session_weak.try_upgrade() {
                     if !session.is_invalid() {
-                        session.shutdown();
+                        session.shutdown_with_reason("sender task error");
                     }
                 }
             }
@@ -636,7 +636,13 @@ impl Session {
     }
 
     pub fn shutdown(&self) {
-        debug!("Shutdown: Invalidating session");
+        self.shutdown_with_reason("requested");
+    }
+
+    /// Invalidate the session and log why, at info on its own target so a
+    /// normal log can show the line without opening other `librespot_core` info lines.
+    pub fn shutdown_with_reason(&self, reason: &str) {
+        info!(target: "librespot_core::session::shutdown", "{}", shutdown_line(reason));
         self.0.data.write().expect(SESSION_DATA_POISON_MSG).invalid = true;
         self.mercury().shutdown();
         self.channel().shutdown();
@@ -893,12 +899,12 @@ where
                 }
                 Poll::Ready(None) => {
                     warn!("Connection to server closed.");
-                    session.shutdown();
+                    session.shutdown_with_reason("connection closed by the server");
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Some(Err(e))) => {
                     error!("Connection to server closed.");
-                    session.shutdown();
+                    session.shutdown_with_reason("connection error");
                     return Poll::Ready(Err(e));
                 }
                 Poll::Pending => break,
@@ -927,7 +933,7 @@ where
             match this.keep_alive_state {
                 ExpectingPing | ExpectingPongAck => {
                     if !session.is_invalid() {
-                        session.shutdown();
+                        session.shutdown_with_reason("keep-alive timeout");
                     }
                     // TODO: Optionally reconnect (with cached/last credentials?)
                     return Poll::Ready(Err(io::Error::new(
@@ -953,5 +959,31 @@ where
         }
 
         Poll::Pending
+    }
+}
+
+/// Text of the session-invalidation log line (pure, so it can be pinned by a test).
+fn shutdown_line(reason: &str) -> String {
+    format!("Shutdown: Invalidating session reason={reason}")
+}
+
+#[cfg(test)]
+mod shutdown_reason_tests {
+    use super::shutdown_line;
+
+    #[test]
+    fn shutdown_line_carries_the_reason() {
+        assert_eq!(
+            shutdown_line("keep-alive timeout"),
+            "Shutdown: Invalidating session reason=keep-alive timeout"
+        );
+    }
+
+    #[test]
+    fn shutdown_line_for_requested() {
+        assert_eq!(
+            shutdown_line("requested"),
+            "Shutdown: Invalidating session reason=requested"
+        );
     }
 }
